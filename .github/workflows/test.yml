@@ -22,3 +22,15 @@ jobs:
         with: { node-version: "${{ matrix.node }}" }
       - run: npm ci
       - run: npm test
+
+  # Runs a trial and the whole factory on a sample repository, with a mocked agent. It needs no secrets and costs nothing.
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - run: npm ci
+      - run: npm run test:e2e

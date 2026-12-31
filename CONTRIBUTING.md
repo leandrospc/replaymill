@@ -24,6 +24,8 @@ npm test
 
 `npm test` builds the code, then runs every test. It needs no Docker, no Claude Code and no account. To run one file after a build, use `node --test test/unit.test.mjs`.
 
+`npm run test:e2e` runs a trial and then the whole factory on a sample repository, on GitHub and on GitLab. It needs Linux, `jq` and Docker, takes less than a minute after the first time, and costs nothing. Docker, git and the generated files are real. The agent, GitHub and GitLab are stand-ins, which are in `test/e2e`, so it does not prove that the real platforms accept the files.
+
 To try your version on another repository, run `npm run build` and `npm link`, then use `replaymill` there. **`replaymill trial run` starts a real agent, which costs money.** Use `--task` and `--max-total` to keep it small.
 
 ## Find your way around
@@ -66,6 +68,6 @@ Keep these rules, because the factory runs code and text that nobody has checked
 - Replaymill has one dependency. Please ask before you add another.
 - Write messages and documentation in short, plain sentences.
 
-The tests run on Node.js 20 and 24 for each pull request, and both must pass.
+The tests run on Node.js 20 and 24 for each pull request, and so do the end-to-end tests. All must pass.
 
 By contributing, you agree that your work is under the [Apache 2.0 license](LICENSE), and that you follow the [Code of Conduct](CODE_OF_CONDUCT.md).
