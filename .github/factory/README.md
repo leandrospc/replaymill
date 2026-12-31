@@ -22,6 +22,7 @@ You need admin access to the repository.
 ## Good to know
 
 - **Cost:** each issue uses up to three agent runs. Each stops at about $1, so an issue costs about $3 at most. You also use GitHub Actions minutes.
+- **When something fails:** the factory tries again by itself if Claude is overloaded, the setup command fails or GitHub does not answer. All tries of an agent share its one budget. If it still stops, it says so on the issue. To try again, remove the label `factory` and add it back.
 - **Who can start it:** anyone who can add labels. Read an issue before you label it, because its text goes to the agents.
 - **Public repositories:** anyone can write an issue and read the factory's logs. Do not add the label `factory` to an issue template, because then anyone could start the factory and spend your money.
 - **Your other checks:** GitHub does not start most workflows for pull requests that a workflow opens. Close and reopen the pull request to start them.

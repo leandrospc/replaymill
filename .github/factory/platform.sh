@@ -13,7 +13,12 @@ commit_email="41898282+github-actions[bot]@users.noreply.github.com"
 protected=(.github .replaymill)
 protected_names=".github or .replaymill"
 
-die() { echo "::error::$1"; exit 1; }
+# The reason goes to the job that comments on the issue. It never contains text from an agent or the issue.
+die() {
+  echo "::error::$1"
+  [ -z "${GITHUB_OUTPUT:-}" ] || echo "reason=$1" >> "$GITHUB_OUTPUT"
+  exit 1
+}
 
 # Shows untrusted text in the log, without letting it give commands to the runner.
 show() { sed -e 's/::/: :/g' -e 's/##\[/# #[/g'; }
@@ -42,8 +47,15 @@ open_change() {
   }
   local branch=$1 title=$2 body=$3
   # Private repositories on some GitHub plans have no draft pull requests.
-  open_pr --draft || open_pr ||
+  # If an answer from GitHub got lost, the pull request may exist already. That is fine.
+  try_open() { { open_pr --draft || open_pr; } 2> "$tmp/pr.txt" || grep -q "already exists" "$tmp/pr.txt" || { show < "$tmp/pr.txt"; return 1; }; }
+  again try_open ||
     die "Could not open the pull request. The work is on the branch $branch. In Settings > Actions > General, allow GitHub Actions to create pull requests."
 }
 
-failed_steps() { jq -r '[to_entries[] | select(.value.result == "failure") | .key] | join(", ")' <<< "$RESULTS"; }
+# A job that runs out of time counts as cancelled.
+failed_steps() {
+  jq -r 'def names(r): [to_entries[] | select(.value.result == r) | .key] | join(", ");
+    names("failure") as $failed | if $failed != "" then $failed else names("cancelled") + " (cancelled, or out of time)" end' <<< "$RESULTS"
+}
+failed_reason() { jq -r '[.[] | select(.result == "failure") | .outputs.reason // empty | select(. != "")] | first // empty' <<< "$RESULTS"; }

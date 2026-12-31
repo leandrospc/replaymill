@@ -17,17 +17,20 @@ env:
   FACTORY_MODEL: {{model}}
   # The planner, the builder and the reviewer each stop at about this amount in US dollars.
   FACTORY_BUDGET_USD: "{{budget}}"
+  # Each of them also stops after this many minutes.
+  FACTORY_AGENT_MINUTES: "{{agentMinutes}}"
   CLAUDE_CODE_VERSION: "{{claudeVersion}}"
 
 jobs:
   plan:
     if: github.event.label.name == 'factory'
     runs-on: ubuntu-latest
-    timeout-minutes: {{agentMinutes}}
+    timeout-minutes: {{agentJobMinutes}}
     permissions:
       contents: read
     outputs:
       ready: ${{ steps.plan.outputs.ready }}
+      reason: ${{ steps.plan.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
@@ -64,13 +67,16 @@ jobs:
     timeout-minutes: {{buildMinutes}}
     permissions:
       contents: read
+    outputs:
+      reason: ${{ steps.build.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v8
         with: { name: plan, path: "${{ runner.temp }}/factory/plan" }
       - run: npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
-      - run: bash .github/factory/factory.sh build
+      - id: build
+        run: bash .github/factory/factory.sh build
         env: *claude
       - uses: actions/upload-artifact@v7
         with: { name: build, path: "${{ runner.temp }}/factory/build" }
@@ -81,19 +87,24 @@ jobs:
     timeout-minutes: {{checkMinutes}}
     permissions:
       contents: read
+    outputs:
+      reason: ${{ steps.check.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
       - uses: actions/download-artifact@v8
         with: { name: build, path: "${{ runner.temp }}/factory/build" }
-      - run: bash .github/factory/factory.sh check
+      - id: check
+        run: bash .github/factory/factory.sh check
 
   review:
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: {{agentMinutes}}
+    timeout-minutes: {{agentJobMinutes}}
     permissions:
       contents: read
+    outputs:
+      reason: ${{ steps.review.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
@@ -102,7 +113,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with: { name: build, path: "${{ runner.temp }}/factory/build" }
       - run: npm install -g "@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION"
-      - run: bash .github/factory/factory.sh review
+      - id: review
+        run: bash .github/factory/factory.sh review
         env: *claude
       - uses: actions/upload-artifact@v7
         with: { name: review, path: "${{ runner.temp }}/factory/review" }
@@ -115,17 +127,21 @@ jobs:
       contents: write
       pull-requests: write
       issues: write
+    outputs:
+      reason: ${{ steps.publish.outputs.reason }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with: { path: "${{ runner.temp }}/factory" }
-      - run: bash .github/factory/factory.sh publish
+      - id: publish
+        run: bash .github/factory/factory.sh publish
         env:
           GH_TOKEN: ${{ github.token }}
 
   report-failure:
     needs: [plan, ask, build, check, review, publish]
-    if: failure()
+    # Not failure(), because a job that runs out of time counts as cancelled.
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

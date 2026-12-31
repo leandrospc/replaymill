@@ -22,13 +22,18 @@ const setup = (...args) => spawnSync(process.execPath, [CLI, "setup", ...args], 
 // A stand-in for GitLab. It answers from answers.json and records each request.
 const SERVER = `
 const fs = require("node:fs");
+const seen = {};
 require("node:http").createServer((req, res) => {
   let body = "";
   req.on("data", (d) => (body += d)).on("end", () => {
     const key = req.method + " " + req.url.replace("/api/v4/projects/5", "");
     fs.appendFileSync("requests.jsonl", JSON.stringify({ key, token: req.headers["private-token"], body }) + "\\n");
-    const answer = JSON.parse(fs.readFileSync("answers.json", "utf8"))[key];
-    res.statusCode = answer === undefined ? 404 : 200;
+    let answer = JSON.parse(fs.readFileSync("answers.json", "utf8"))[key];
+    // A list under "first" gives the status of the first answers, before the real one.
+    seen[key] = (seen[key] ?? 0) + 1;
+    const early = answer?.first?.[seen[key] - 1];
+    if (answer?.first) answer = early ? { message: answer.message ?? "Bad gateway" } : answer.then;
+    res.statusCode = early ?? (answer === undefined ? 404 : 200);
     res.end(JSON.stringify(answer ?? { message: "404 Not found" }));
   });
 }).listen(0, "127.0.0.1", function () { console.log(this.address().port); });
@@ -45,6 +50,7 @@ while [ $# -gt 3 ]; do
 done
 cd "$dir" && exec env -i PATH="$PATH" "\${settings[@]}" "$@"
 `, 0o755);
+  put(join(bin, "sleep"), `#!/bin/sh\necho "$1" >> "${root}/waits"\n`, 0o755);
   put(join(bin, "claude"), `#!/usr/bin/env bash
 [ "$1" != --version ] || { echo "2.1.284 (Claude Code)"; exit; }
 cat > "${root}/prompt"; env > "${root}/env"
@@ -101,7 +107,7 @@ const step = (name, env = {}) => {
       PATH: bin + delimiter + process.env.PATH, HOME: root, CI_PROJECT_DIR: repo, CI_PROJECT_ID: "5", CI_PROJECT_URL: url,
       CI_API_V4_URL: `http://127.0.0.1:${port}/api/v4`, CI_SERVER_HOST: "gitlab.example", CI_DEFAULT_BRANCH: "main", CI_COMMIT_BRANCH: "main",
       CI_COMMIT_REF_NAME: "main", CI_PIPELINE_ID: "99", CI_JOB_ID: "1", CI_PIPELINE_URL: "https://gitlab.example/p/99", CI_JOB_TOKEN: "job-secret",
-      FACTORY_ISSUE: "7", FACTORY_MODEL: "m", FACTORY_BUDGET_USD: "1",
+      FACTORY_ISSUE: "7", FACTORY_MODEL: "m", FACTORY_BUDGET_USD: "1", FACTORY_AGENT_MINUTES: "15",
       GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `url.${join(root, "origin.git")}.insteadOf`, GIT_CONFIG_VALUE_0: `http://oauth2@127.0.0.1:${port}/o/r.git`,
       ...(AGENT_JOBS.includes(name) ? { ANTHROPIC_API_KEY: "sk-test" } : name === "check" ? {} : { FACTORY_GITLAB_TOKEN: "write-secret" }),
       ...env,
@@ -241,4 +247,25 @@ test("questions and failures go to the issue", linux, () => {
   assert.match(step("build", { AGENT: `echo x > .gitlab-ci.yml; ${answer()}` }).all, /ERROR: The change touches \.gitlab, \.gitlab-ci\.yml/);
   ok(step("report"));
   assert.match(sent("POST /issues/7/notes").body, /stopped at this step: \*\*check\*\*\. No merge request/);
+});
+
+test("GitLab gets a second chance, but never a second pipeline", linux, () => {
+  install();
+  const count = (key) => requests().filter((r) => r.key === key).length;
+  // The stand-in counts requests from its start, so this test uses paths of its own.
+  answers({ "GET /issues/70": { first: [502], then: { ...ISSUE, iid: 70 } }, "GET /issues/70/resource_label_events?per_page=100&page=1": [event(1, 3)] });
+  ok(step("issue", { FACTORY_ISSUE: "70" }));
+  assert.equal(count("GET /issues/70"), 2);
+  const issue = JSON.parse(readFileSync(join(repo, ".factory-temp/factory/issue/issue.json"), "utf8"));
+  assert.equal(issue.iid, 70);
+
+  put(join(root, "payload.json"), JSON.stringify({ object_kind: "issue", object_attributes: { iid: 7, state: "opened" }, changes: { labels: { previous: [], current: [{ title: "factory" }] } } }));
+  answers({ "POST /pipeline": { first: Array(50).fill(502) } });
+  assert.match(step("start", { TRIGGER_PAYLOAD: join(root, "payload.json"), FACTORY_ISSUE: "" }).all, /ERROR: Could not start the factory/);
+  assert.equal(count("POST /pipeline"), 1);
+
+  ok(step("plan", { AGENT: PLAN })); ok(step("build", { AGENT: FIX })); ok(step("review", { AGENT: REVIEW }));
+  answers({ "POST /merge_requests": { first: Array(50).fill(409), message: ["Another open merge request already exists for this source branch: !1"] } });
+  ok(step("publish"));
+  assert.equal(count("POST /merge_requests"), 1);
 });

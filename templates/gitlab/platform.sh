@@ -41,10 +41,15 @@ guard() {
 
 # Calls GitLab: api METHOD PATH [curl options]. The token stays out of the process list.
 api() {
-  local method=$1 path=$2
+  local method=$1 path=$2 code=0 retry=()
   shift 2
-  curl -sS --fail-with-body --max-time 60 -X "$method" -H @<(printf 'PRIVATE-TOKEN: %s\n' "$FACTORY_GITLAB_TOKEN") \
-    -H "Content-Type: application/json" "$CI_API_V4_URL/projects/$CI_PROJECT_ID$path" "$@"
+  # Only reading is always safe to repeat. A repeated POST could, for example, start the factory twice.
+  [ "$method" != GET ] || retry=(--retry 3 --retry-delay 2 --retry-connrefused)
+  rm -f "$tmp/response"
+  curl -sS --fail-with-body --max-time 60 "${retry[@]}" -o "$tmp/response" -X "$method" -H @<(printf 'PRIVATE-TOKEN: %s\n' "$FACTORY_GITLAB_TOKEN") \
+    -H "Content-Type: application/json" "$CI_API_V4_URL/projects/$CI_PROJECT_ID$path" "$@" || code=$?
+  [ ! -f "$tmp/response" ] || cat "$tmp/response"
+  return "$code"
 }
 
 issue_title() { jq -r .title "$issue_file"; }
@@ -106,9 +111,12 @@ failed_steps() {
   echo "${names:-unknown}"
 }
 
+# The job's log has the reason. Jobs cannot pass it on here.
+failed_reason() { :; }
+
 comment() {
   jq -Rs '{body: .}' "$1" | api POST "/issues/$issue/notes" --data-binary @- > "$tmp/note.json" ||
-    { show < "$tmp/note.json"; die "Could not comment on issue #$issue."; }
+    { show < "$tmp/note.json"; return 1; }
 }
 
 # Pushes without starting a branch pipeline, because nobody has read the change yet.
@@ -121,9 +129,14 @@ push() {
 
 # Opens a draft merge request from the branch $1 with the title $2 and the text in the file $3.
 open_change() {
+  try_open() {
+    api POST /merge_requests --data-binary "@$tmp/new.json" > "$tmp/merge.json" && return
+    show < "$tmp/merge.json"
+    # If an answer from GitLab got lost, the merge request may exist already. That is fine.
+    grep -q "already exists" "$tmp/merge.json"
+  }
   jq -n --arg branch "$1" --arg target "$CI_DEFAULT_BRANCH" --arg title "Draft: $2" --rawfile text "$3" \
-    '{source_branch: $branch, target_branch: $target, title: $title, description: $text, remove_source_branch: true}' |
-    api POST /merge_requests --data-binary @- > "$tmp/merge.json" ||
-    { show < "$tmp/merge.json"; die "Could not open the merge request. The work is on the branch $1."; }
-  echo "Opened $(jq -r .web_url "$tmp/merge.json")"
+    '{source_branch: $branch, target_branch: $target, title: $title, description: $text, remove_source_branch: true}' > "$tmp/new.json"
+  again try_open || die "Could not open the merge request. The work is on the branch $1."
+  echo "Opened $(jq -r '.web_url // "the merge request"' "$tmp/merge.json")"
 }

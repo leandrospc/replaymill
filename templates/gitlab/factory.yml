@@ -12,6 +12,8 @@ variables:
   FACTORY_MODEL: {{model}}
   # The planner, the builder and the reviewer each stop at about this amount in US dollars.
   FACTORY_BUDGET_USD: "{{budget}}"
+  # Each of them also stops after this many minutes.
+  FACTORY_AGENT_MINUTES: "{{agentMinutes}}"
   CLAUDE_CODE_VERSION: "{{claudeVersion}}"
   GIT_DEPTH: "1"
 

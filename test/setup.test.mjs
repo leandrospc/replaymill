@@ -36,13 +36,16 @@ while [ $# -gt 3 ]; do
   case "$1" in --mount) dir=\${2#*source=}; dir=\${dir%%,*}; shift ;; -e) settings+=("$2"); shift ;; esac
   shift
 done
+eval "$DOCKER"
 cd "$dir" && exec env -i PATH="$PATH" "\${settings[@]}" "$@"
 `, 0o755);
   put(join(bin, "gh"), `#!/usr/bin/env bash
 echo "$*" >> "${root}/gh.log"
 case "$*" in *--draft*) [ -z "$NO_DRAFTS" ] || exit 1 ;; esac
+eval "$GH"
 while [ $# -gt 0 ]; do [ "$1" != --body-file ] || cp "$2" "${root}/body.md"; shift; done
 `, 0o755);
+  put(join(bin, "sleep"), `#!/bin/sh\necho "$1" >> "${root}/waits"\n`, 0o755);
   put(join(bin, "claude"), `#!/usr/bin/env bash
 [ "$1" != --version ] || { echo "2.1.284 (Claude Code)"; exit; }
 prompt=$(cat); echo "$prompt" > "${root}/prompt"; echo "$*" > "${root}/args"
@@ -53,7 +56,7 @@ after(() => rmSync(root, { recursive: true, force: true }));
 
 beforeEach(() => {
   for (const d of ["repo", "origin.git", "temp"]) rmSync(join(root, d), { recursive: true, force: true });
-  for (const f of ["gh.log", "docker.log", "body.md", "output"]) rmSync(join(root, f), { force: true });
+  for (const f of ["gh.log", "docker.log", "body.md", "output", "waits", "tries"]) rmSync(join(root, f), { force: true });
   repo = join(root, "repo");
   mkdirSync(repo);
   mkdirSync(join(root, "temp"));
@@ -76,7 +79,7 @@ const step = (name, env = {}) => {
     env: {
       PATH: bin + delimiter + process.env.PATH, HOME: root, RUNNER_TEMP: join(root, "temp"), GITHUB_EVENT_PATH: join(root, "event.json"),
       GITHUB_OUTPUT: join(root, "output"), GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "99",
-      FACTORY_MODEL: "m", FACTORY_BUDGET_USD: "1", ANTHROPIC_API_KEY: "sk-test", ...env,
+      FACTORY_MODEL: "m", FACTORY_BUDGET_USD: "1", FACTORY_AGENT_MINUTES: "15", ANTHROPIC_API_KEY: "sk-test", ...env,
     },
   });
   return { ...r, all: r.stdout + r.stderr };
@@ -195,4 +198,92 @@ test("failing tests, forbidden files, empty work and agent errors all stop it", 
   assert.match(step("plan", { AGENT: PLAN, ANTHROPIC_API_KEY: "" }).all, /Add the secret/);
   ok(step("failed", { RESULTS: JSON.stringify({ plan: { result: "success" }, check: { result: "failure" } }) }));
   assert.match(read("body.md"), /stopped at this step: \*\*check\*\*\. No pull request was opened/);
+});
+
+/** Counts its calls in $n, across tries. */
+const nth = (script) => `echo x >> "${root}/tries"; n=$(wc -l < "${root}/tries"); ${script}`;
+const waits = () => (existsSync(join(root, "waits")) ? read("waits").trim().split("\n").map(Number) : []);
+const refused = (more) => `echo '${JSON.stringify({ is_error: true, total_cost_usd: 0.1, ...more })}'; exit 1`;
+const OVERLOADED = refused({ result: "API Error: Repeated 529 Overloaded errors" });
+const again = () => { for (const f of ["waits", "tries", "output"]) rmSync(join(root, f), { force: true }); };
+
+test("the agent tries again after a temporary error, from a clean copy and within one budget", linux, () => {
+  install();
+  ok(step("plan", { AGENT: PLAN }));
+  ok(step("build", { AGENT: nth(`if [ $n -lt 3 ]; then echo x > src/leftover.txt; echo x > src/add.mjs; ${OVERLOADED}; fi; ls src > "${root}/seen"; ${FIX}`) }));
+  assert.deepEqual(waits(), [30, 120]);
+  assert.equal(read("seen"), "add.mjs\n");
+  assert.match(read("args"), /--max-budget-usd 0\.8 /);
+  assert.doesNotMatch(read("temp/factory/build/change.patch"), /leftover/);
+  assert.equal(Number(read("temp/factory/build/cost")), 0.45);
+  ok(step("check"));
+});
+
+test("only temporary errors with enough budget and time left are tried again", linux, () => {
+  install();
+  for (const [agent, message, tries, env] of [
+    [OVERLOADED, /reason=Claude was overloaded/, 3],
+    [refused({ result: "Too many requests", api_error_status: 429 }), /reason=Claude was overloaded/, 3],
+    [refused({ result: "API Error: 529", total_cost_usd: 0.6 }), /reason=Claude was overloaded/, 1],
+    [refused({ result: "API Error: 529", total_cost_usd: undefined }), /reason=Claude was overloaded/, 1],
+    [OVERLOADED, /reason=Claude was overloaded/, 1, { FACTORY_AGENT_MINUTES: "2" }],
+    [refused({ result: "The API Error: 529 in the test" }), /reason=The agent did not finish/, 1],
+    [refused({ result: "Please run /login" }), /reason=Claude did not accept the credential/, 1],
+    [refused({ subtype: "error_max_budget_usd" }), /reason=The agent reached its budget of \$1\./, 1],
+    ["echo 'not json'; exit 1", /reason=The agent did not finish/, 1],
+    [`exec ${process.execPath} -e 'setTimeout(() => {}, 9000)'`, /reason=The agent did not finish in/, 1, { FACTORY_AGENT_MINUTES: "1", FAST: "1" }],
+  ]) {
+    again();
+    // "timeout" counts in seconds here, so that the last case takes 1 second.
+    if (env?.FAST) put(join(bin, "timeout"), `#!/bin/sh\nshift 2\nexec /usr/bin/timeout 1 "$@"\n`, 0o755);
+    const r = step("plan", { AGENT: nth(agent), ...env });
+    rmSync(join(bin, "timeout"), { force: true });
+    assert.equal(r.status, 1);
+    assert.match(read("output"), message, r.all);
+    assert.equal(read("tries").trim().split("\n").length, tries, agent);
+  }
+});
+
+test("setup gets a second try from a clean copy, and Docker's own errors are named", linux, () => {
+  install();
+  ok(step("plan", { AGENT: PLAN })); ok(step("build", { AGENT: FIX }));
+  again();
+  ok(step("check", { DOCKER: nth('[ $n != 1 ] || { touch "$dir/half"; mkdir -p "$dir/ro/x"; chmod a-w "$dir/ro"; exit 1; }; [ ! -e "$dir/half" ] || exit 9') }));
+  assert.deepEqual(waits(), [20]);
+  for (const [code, message] of [[125, /Docker could not start/], [124, /setup command reached its time limit/], [1, /reason=The setup command failed\./]]) {
+    again();
+    assert.equal(step("check", { DOCKER: `exit ${code}` }).status, 1);
+    assert.match(read("output"), message);
+  }
+  again();
+  step("check", { DOCKER: nth("[ $n = 1 ] || exit 124") });
+  assert.match(read("output"), /reason=The test command reached its time limit/);
+});
+
+test("publishing tries again, and accepts a pull request that already exists", linux, () => {
+  install();
+  ok(step("plan", { AGENT: PLAN })); ok(step("build", { AGENT: FIX })); ok(step("review", { AGENT: REVIEW }));
+  // Each try is a new job, so main must not have the commit of the one before.
+  const start = git("rev-parse", "main").trim();
+  const publish = (env) => { again(); git("reset", "-q", "--hard", start); return step("publish", env); };
+  ok(publish({ GH: nth('[ $n -gt 2 ] || { echo "HTTP 502" >&2; exit 1; }') }));
+  assert.deepEqual(waits(), [5]);
+  ok(publish({ GITHUB_RUN_ATTEMPT: "2", GH: "echo 'a pull request for this branch already exists:' >&2; exit 1" }));
+  assert.deepEqual(waits(), []);
+  const r = publish({ GITHUB_RUN_ATTEMPT: "3", GH: "echo 'HTTP 502' >&2; exit 1" });
+  assert.match(r.all, /HTTP 502[\s\S]*::error::Could not open the pull request\. The work is on the branch factory\/issue-7-99-3/);
+});
+
+test("the comment on the issue gives the reason, also when a job runs out of time", linux, () => {
+  install();
+  ok(step("failed", { RESULTS: JSON.stringify({ plan: { result: "success", outputs: { ready: "true", reason: "" } }, build: { result: "failure", outputs: { reason: "It broke." } }, check: { result: "skipped", outputs: {} } }) }));
+  assert.match(read("body.md"), /step: \*\*build\*\*\.[\s\S]*\n\nIt broke\.\n\nTo try again, remove the label/);
+  ok(step("failed", { RESULTS: JSON.stringify({ plan: { result: "cancelled", outputs: {} }, build: { result: "skipped", outputs: {} } }) }));
+  assert.match(read("body.md"), /\*\*plan \(cancelled, or out of time\)\*\*/);
+  const { jobs } = parse(readFileSync(join(repo, ".github/workflows/factory.yml"), "utf8"));
+  assert.match(jobs["report-failure"].if, /'cancelled'/);
+  for (const name of ["plan", "build", "check", "review", "publish"]) {
+    const id = /steps\.(\w+)\.outputs\.reason/.exec(jobs[name].outputs.reason)[1];
+    assert.ok(jobs[name].steps.some((s) => s.id === id && s.run.endsWith(`factory.sh ${name}`)), name);
+  }
 });

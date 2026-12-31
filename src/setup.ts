@@ -100,7 +100,7 @@ export async function writeFactory(
     claudeVersion,
     agentMinutes: String(config.agentTimeoutMinutes),
     protected: platform.protected,
-    // GitLab's jobs also install their tools in this time.
+    // The jobs also install their tools in this time.
     agentJobMinutes: String(config.agentTimeoutMinutes + 5),
     // Setup, the agent, and the time that the platform needs to prepare the job.
     buildMinutes: String(config.agentTimeoutMinutes + config.testTimeoutMinutes + 10),

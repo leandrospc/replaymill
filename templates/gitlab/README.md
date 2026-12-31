@@ -44,6 +44,7 @@ Without step 7, the factory works but you start it by hand.
 ## Good to know
 
 - **Cost:** each issue uses up to three agent runs. Each stops at about ${{budget}}, so an issue costs about ${{total}} at most. You also use compute minutes. With the webhook, every change to any issue uses a short job.
+- **When something fails:** the factory tries again by itself if Claude is overloaded, the setup command fails or GitLab does not answer. All tries of an agent share its one budget. If it still stops, it says so on the issue. To try again, remove the label `factory` and add it back.
 - **Who can start it:** people with at least the Developer role. Read an issue before you label it, because its text goes to the agents.
 - **A stopped pipeline can be normal:** when the planner has questions, the pipeline shows as failed and the questions are on the issue.
 - **Your other pipelines:** the factory's push starts no branch pipeline. If your `.gitlab-ci.yml` has merge request pipelines, they do start, with code that nobody has read yet. Protect the variables that such code must not see.
