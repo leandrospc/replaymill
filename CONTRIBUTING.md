@@ -38,6 +38,8 @@ To try your version on another repository, run `npm run build` and `npm link`, t
 | `src/trial.ts` | One run: agent, clean copy, hidden tests, review |
 | `src/agent.ts` | Starting Claude Code or a custom agent |
 | `src/sandbox.ts` | Running the project's code in Docker |
+| `src/workspace.ts` | Working copies, and removing them after a crash |
+| `src/results.ts` | Saving and reading the results of a trial |
 | `src/report.ts` | The report and its suggestions |
 | `src/setup.ts` | `replaymill setup`, which fills in `templates` |
 | `templates` | The factory. `factory.sh` has the steps that all platforms share |

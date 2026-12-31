@@ -125,10 +125,21 @@ testTimeoutMinutes: ${DEFAULTS.testTimeoutMinutes}
   return { path, detected: preset?.file };
 }
 
+/** Reads a YAML file. An error names the file, because the parser only knows the line. */
+export async function readYaml(path: string): Promise<unknown> {
+  const text = await readFile(path, "utf8");
+  try {
+    return parse(text);
+  } catch (e) {
+    throw new Error(`${path} is not valid YAML. ${(e as Error).message.trim()}`);
+  }
+}
+
 export async function loadConfig(repo: string): Promise<Config> {
   const path = join(repo, DIR, "trial.yml");
   if (!existsSync(path)) throw new Error(`No ${DIR}/trial.yml here. Run "replaymill trial init" first.`);
-  const raw = (parse(await readFile(path, "utf8")) ?? {}) as Partial<Config>;
+  const raw = (await readYaml(path) ?? {}) as Partial<Config>;
+  if (typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${path} must contain settings, such as "test: npm test".`);
   const known = new Set([...Object.keys(DEFAULTS), "setup", "test"]);
   const unknown = Object.keys(raw).filter((k) => !known.has(k));
   if (unknown.length) throw new Error(`Unknown setting in ${path}: ${unknown.join(", ")}`);

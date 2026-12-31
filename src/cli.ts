@@ -1,16 +1,17 @@
 #!/usr/bin/env node
-import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { readFile } from "node:fs/promises";
+import { relative } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { DIR, initConfig, loadConfig, type Config } from "./config.js";
 import { exec, mapLimit } from "./exec.js";
 import { git } from "./git.js";
-import { report, type TrialResults } from "./report.js";
+import { report, unfinished, type TrialResults } from "./report.js";
+import { createResults, latestResults, saver } from "./results.js";
 import { detectPlatform, platformNames, writeFactory, type PlatformName } from "./setup.js";
 import { candidates, loadTasks, saveTask, spread, taskExists, toTask } from "./tasks.js";
 import { runTask, verifyTask, type RunResult } from "./trial.js";
+import { removeLeftovers } from "./workspace.js";
 
 const HELP = `Replaymill tests a coding agent on your repository's own past changes,
 then sets up a software factory with limits based on the results.
@@ -31,6 +32,7 @@ Commands of "trial":
               --attempts <n>   Runs per task (default 1)
               --parallel <n>   Runs at once (default 3)
               --max-total <n>  Start no run that could take the total above this many US dollars
+              --resume         Go on with the latest trial: do the runs that did not finish or had errors
               --yes            Do not ask before starting
   report    Print the latest report
 
@@ -65,6 +67,11 @@ async function checkTools(config: Config, agent: boolean) {
   }
 }
 
+async function cleanUp(config: Config) {
+  const n = await removeLeftovers(config.isolation === "docker");
+  if (n) console.log(`Removed ${n} working ${n === 1 ? "copy" : "copies"} left by a command that was stopped.`);
+}
+
 async function find(repo: string, args: string[]) {
   const { values } = parseArgs({ args, options: {
     count: { type: "string" }, scan: { type: "string" }, commit: { type: "string", multiple: true }, parallel: { type: "string" },
@@ -73,6 +80,7 @@ async function find(repo: string, args: string[]) {
   const parallel = count(values.parallel, 3, "parallel");
   const config = await loadConfig(repo);
   await checkTools(config, false);
+  await cleanUp(config);
   let all = await candidates(repo, config, count(values.scan, 500, "scan"));
   if (values.commit) {
     const missing = values.commit.filter((id) => !all.some((c) => c.commit.startsWith(id)));
@@ -106,23 +114,50 @@ async function find(repo: string, args: string[]) {
   if (saved) console.log(`Next: edit each request in ${DIR}/tasks, then run "replaymill trial run".`);
 }
 
+/** What to say if someone stops the program now. */
+let onStop: string | undefined;
+
+/** A run that is done again still cost what its first try did. */
+function withEarlierCost(now: RunResult, before: RunResult): RunResult {
+  const known = [now.costUsd, before.costUsd].filter((c) => c !== undefined);
+  return {
+    ...now, charge: now.charge + before.charge,
+    ...(known.length ? { costUsd: known.reduce((a, b) => a + b, 0) } : {}),
+    ...(now.costUnknown || before.costUnknown ? { costUnknown: true } : {}),
+  };
+}
+
 async function run(repo: string, args: string[]) {
   const { values } = parseArgs({
     args,
     options: {
       task: { type: "string", multiple: true }, attempts: { type: "string" }, parallel: { type: "string" },
-      "max-total": { type: "string" }, yes: { type: "boolean" },
+      "max-total": { type: "string" }, yes: { type: "boolean" }, resume: { type: "boolean" },
     },
   });
   const config = await loadConfig(repo);
   const attempts = count(values.attempts, 1, "attempts");
-  const tasks = await loadTasks(repo, values.task);
+  const parallel = count(values.parallel, 3, "parallel");
+  if (values.resume && (values.task || values.attempts)) throw new UsageError("--resume does the runs of the latest trial, so it does not go with --task or --attempts.");
+  const agentName = config.agent.type === "claude" ? `Claude Code, ${config.agent.model}` : `custom (${config.agent.command})`;
+  const earlier = values.resume ? await latestResults(repo, () => true) : undefined;
+  const todo = earlier && unfinished(earlier.results);
+  if (values.resume) {
+    if (!earlier?.results.planned) throw new Error("There is no trial to go on with. Start one without --resume.");
+    if (!todo!.length) throw new Error("Every run of the latest trial has finished. Start a new one without --resume.");
+    if (earlier.results.agent !== agentName) {
+      throw new Error(`The latest trial used ${earlier.results.agent}, but trial.yml now says ${agentName}. Change it back, or start a new trial without --resume.`);
+    }
+  }
+  const tasks = await loadTasks(repo, todo ? [...new Set(todo.map((r) => r.task))] : values.task);
   if (!tasks.length) throw new Error(`No tasks yet. Run "replaymill trial find" first.`);
   await checkTools(config, true);
+  await cleanUp(config);
 
   const paid = config.agent.type === "claude";
   const perRun = config.budgetPerRunUsd * (paid && config.review ? 2 : 1);
-  const jobs = Array.from({ length: attempts }, (_, a) => tasks.map((task) => ({ task, attempt: a + 1 }))).flat();
+  const jobs = todo?.map((r) => ({ task: tasks.find((t) => t.id === r.task)!, attempt: r.attempt }))
+    ?? Array.from({ length: attempts }, (_, a) => tasks.map((task) => ({ task, attempt: a + 1 }))).flat();
   const maxTotal = values["max-total"] === undefined ? perRun * jobs.length : Number(values["max-total"]);
   if (!(maxTotal > 0)) throw new UsageError("--max-total must be a number above 0.");
   if (!paid && values["max-total"] !== undefined) {
@@ -130,7 +165,8 @@ async function run(repo: string, args: string[]) {
   }
 
   const drafts = tasks.filter((t) => !t.reviewed);
-  console.log(`${jobs.length} run(s): ${tasks.length} task(s), ${attempts} attempt(s) each.`);
+  if (earlier) console.log(`Going on with the trial from ${earlier.results.startedAt}: ${jobs.length} of ${earlier.results.planned!.length} run(s) left. The limit below is for these.`);
+  else console.log(`${jobs.length} run(s): ${tasks.length} task(s), ${attempts} attempt(s) each.`);
   if (paid) console.log(`Model: ${config.agent.model}. Limit: about $${Math.min(maxTotal, perRun * jobs.length).toFixed(2)} in total. Small tasks usually cost much less.`);
   else console.log("This uses your own agent command. Replaymill cannot see or limit what it costs.");
   if (drafts.length) console.log(`${drafts.length} request(s) are unedited drafts, which can make tasks unfair: ${drafts.map((t) => t.id).join(", ")}`);
@@ -143,21 +179,20 @@ async function run(repo: string, args: string[]) {
     if (!/^y(es)?$/i.test(answer.trim())) return console.log("Nothing was run.");
   }
 
-  const startedAt = new Date().toISOString();
-  const outDir = join(repo, DIR, "results", startedAt.replace(/[:.]/g, "-"));
-  await mkdir(outDir, { recursive: true });
-  const results: TrialResults = {
-    startedAt, runs: [], skipped: 0,
-    agent: paid ? `Claude Code, ${config.agent.model}` : `custom (${config.agent.command})`,
+  const results: TrialResults = earlier?.results ?? {
+    startedAt: new Date().toISOString(), agent: agentName, runs: [], skipped: 0,
+    planned: jobs.map(({ task, attempt }) => ({ task: task.id, attempt })),
   };
-  const save = async () => {
-    await writeFile(join(outDir, "results.json"), JSON.stringify(results, null, 2) + "\n");
-    await writeFile(join(outDir, "report.md"), report(results));
-  };
+  results.skipped = 0;
+  delete results.skipReason;
+  const outDir = earlier?.dir ?? await createResults(repo, results.startedAt);
+  const save = saver(outDir, results);
+  await save();
+  onStop = `Stopped. The runs that finished are saved in ${relative(repo, outDir)}. Runs in progress were lost, and may have cost money. To do the rest, run "replaymill trial run --resume".`;
   // Money that is spent, or that a run in progress could still spend.
   let committed = 0;
   let errorsInARow = 0;
-  await mapLimit(jobs, count(values.parallel, 3, "parallel"), async ({ task, attempt }) => {
+  await mapLimit(jobs, parallel, async ({ task, attempt }) => {
     const stop = errorsInARow >= 3 ? "3 runs in a row had errors"
       : paid && committed + perRun > maxTotal + 1e-9 ? "the spending limit was reached" : undefined;
     if (stop) {
@@ -178,24 +213,21 @@ async function run(repo: string, args: string[]) {
     });
     committed += r.charge - perRun - retried;
     errorsInARow = r.status === "error" ? errorsInARow + 1 : 0;
-    results.runs.push(r);
+    const before = results.runs.findIndex((o) => o.task === r.task && o.attempt === r.attempt);
+    if (before < 0) results.runs.push(r);
+    else results.runs[before] = withEarlierCost(r, results.runs[before]!);
     console.log(`  ${r.status.padEnd(6)} ${r.task} #${r.attempt}${r.costUsd === undefined ? "" : ` $${r.costUsd.toFixed(2)}`}${r.detail ? `: ${r.detail.replace(/\s+/g, " ").slice(0, 200)}` : ""}`);
     await save();
   });
   await save();
+  onStop = undefined;
   console.log(`\n${report(results)}\nSaved in ${relative(repo, outDir)}`);
+  if (unfinished(results).length) console.log(`To do the ${unfinished(results).length} run(s) that have no result, run "replaymill trial run --resume".`);
   if (results.runs.every((r) => r.status === "error")) process.exitCode = 1;
 }
 
-async function latestResults(repo: string): Promise<TrialResults | undefined> {
-  const dir = join(repo, DIR, "results");
-  const names = existsSync(dir) ? (await readdir(dir)).sort() : [];
-  const last = names.at(-1);
-  return last ? JSON.parse(await readFile(join(dir, last, "results.json"), "utf8")) as TrialResults : undefined;
-}
-
 async function latest(repo: string) {
-  const results = await latestResults(repo);
+  const results = (await latestResults(repo))?.results;
   if (!results) throw new Error(`No results yet. Run "replaymill trial run" first.`);
   console.log(report(results));
 }
@@ -210,7 +242,7 @@ async function setup(repo: string, args: string[]) {
   const config = await loadConfig(repo);
   // The factory uses the same Claude Code version as the trial, so that an update cannot change it unnoticed.
   const version = (await exec("claude", ["--version"]).catch(() => undefined))?.stdout.match(/^\d+\.\d+\.\d+/)?.[0];
-  const results = await latestResults(repo);
+  const results = (await latestResults(repo))?.results;
   const { files, dir } = await writeFactory(repo, platform, config, version ?? "latest", results);
   console.log(`Wrote the factory:\n${files.map((f) => `  ${f}`).join("\n")}\n`);
   if (!results) console.log(`No trial results yet, so ${dir}/policy.md has no proven limits. Run "replaymill trial run" to get them.`);
@@ -219,8 +251,8 @@ async function setup(repo: string, args: string[]) {
 }
 
 async function repoRoot(): Promise<string> {
-  return (await git(["rev-parse", "--show-toplevel"]).catch(() => {
-    throw new Error("Run this inside a git repository.");
+  return (await git(["rev-parse", "--show-toplevel"]).catch((e: Error) => {
+    throw /not a git repository/i.test(e.message) ? new Error("Run this inside a git repository.") : e;
   })).trim();
 }
 
@@ -251,10 +283,17 @@ async function main() {
   }
 }
 
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => process.exit(130));
+// Exiting also stops the agents and removes the working copies.
+for (const [signal, code] of [["SIGHUP", 129], ["SIGINT", 130], ["SIGTERM", 143]] as const) {
+  process.on(signal, () => {
+    if (onStop) console.error(`\n${onStop}`);
+    process.exit(code);
+  });
+}
 
 main().catch((e: Error & { code?: string }) => {
   const usage = e instanceof UsageError || e.code?.startsWith("ERR_PARSE_ARGS");
   console.error(e.message);
+  if (onStop) console.error(onStop);
   process.exit(usage ? 2 : 1);
 });

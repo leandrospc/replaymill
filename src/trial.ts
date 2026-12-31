@@ -1,5 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { runAgent, reviewChange, type Review } from "./agent.js";
@@ -7,6 +6,7 @@ import { globs, type Config } from "./config.js";
 import { git, Snapshots, type FileChange } from "./git.js";
 import { failures, Sandbox, tail } from "./sandbox.js";
 import type { Size, Task } from "./tasks.js";
+import { remove, workspace } from "./workspace.js";
 
 export interface RunResult {
   task: string;
@@ -30,17 +30,6 @@ export interface RunResult {
   agentLines: number;
   originalLines: number;
 }
-
-/** Working copies live outside the repository, so that the agent cannot walk up into it. */
-async function workspace(): Promise<string> {
-  let base = join(process.env.XDG_CACHE_HOME || join(homedir(), ".cache"), "replaymill");
-  // The agent may run only one exact command, the path of the test script, so that path cannot need quotes.
-  if (/[^\w./-]/.test(base)) base = join(tmpdir(), "replaymill");
-  await mkdir(base, { recursive: true });
-  return mkdtemp(join(base, "run-"));
-}
-
-const remove = (dir: string) => rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
 
 async function trees(repo: string, commit: string) {
   const parse = async (rev: string) => (await git(["rev-parse", "--verify", `${rev}^{tree}`], { cwd: repo })).trim();
@@ -92,12 +81,16 @@ export async function runTask(
     task: task.id, type: task.type, size: task.size, attempt,
     status: "error", charge: 0, minutes: 0, extraFiles: [], agentLines: 0, originalLines: 0,
   };
+  /** The agent or the reviewer has started, so money may be spent. */
+  let paidPart = false;
   const withRetries = async <T extends { costUsd?: number; retryable?: boolean; notRun?: boolean }>(once: () => Promise<T>) => {
     for (let tries = 0; ; tries++) {
       const r = await once().catch((e: unknown) => {
-        // The agent may have spent money before this, so count the whole budget.
-        result.charge += config.budgetPerRunUsd;
-        result.costUnknown = true;
+        // Nothing is spent until the agent starts. After that the cost is unknown, so count the whole budget.
+        if (paidPart) {
+          result.charge += config.budgetPerRunUsd;
+          result.costUnknown = true;
+        }
         throw e;
       });
       if (r.notRun) return r;
@@ -117,6 +110,7 @@ export async function runTask(
   const lines = (files: FileChange[]) => files.reduce((n, f) => n + f.lines, 0);
   /** Runs the agent in a clean copy, so that no try sees what an earlier one left. */
   const tryAgent = async () => {
+    paidPart = false;
     if (dir) await remove(dir);
     dir = await workspace();
     const snaps = await Snapshots.create(repo, dir);
@@ -131,6 +125,7 @@ export async function runTask(
     await box.writeTestScript(script);
 
     const agentStarted = Date.now();
+    paidPart = true;
     const agent = await runAgent(config, task.request, work, script);
     await box.stop();
     result.minutes += (Date.now() - agentStarted) / 60_000;

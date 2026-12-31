@@ -7,6 +7,13 @@ export interface TrialResults {
   /** Runs that were not started. */
   skipped: number;
   skipReason?: string;
+  /** Every run of the trial, so that a trial that stopped can go on. Older results do not have it. */
+  planned?: { task: string; attempt: number }[];
+}
+
+/** Planned runs without a result that can be judged. */
+export function unfinished(t: TrialResults): { task: string; attempt: number }[] {
+  return (t.planned ?? []).filter((p) => !t.runs.some((r) => r.task === p.task && r.attempt === p.attempt && r.status !== "error"));
 }
 
 /** Below this many tasks, a group says too little to suggest anything. */
@@ -63,6 +70,8 @@ export function report(t: TrialResults): string {
   }
   if (errors) warnings.push(`${errors} run(s) could not be judged and are left out of the suggestions.`);
   if (t.skipped) warnings.push(`${t.skipped} run(s) were not started because ${t.skipReason ?? "the trial stopped early"}.`);
+  const missing = t.planned ? t.planned.length - t.runs.length - t.skipped : 0;
+  if (missing > 0) warnings.push(`${missing} run(s) have not finished, and are not in this report.`);
   if (known.length < t.runs.length || t.runs.some((r) => r.costUnknown)) warnings.push("The cost of some runs is unknown, so the total is too low.");
 
   const detail = t.runs.map((r) => {

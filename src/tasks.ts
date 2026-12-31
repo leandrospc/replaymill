@@ -1,8 +1,8 @@
-import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { parse, stringify } from "yaml";
-import { DIR, globs, type Config } from "./config.js";
+import { stringify } from "yaml";
+import { DIR, globs, readYaml, type Config } from "./config.js";
 import { git, parseNumstat, type FileChange } from "./git.js";
 
 export type Size = "small" | "medium" | "large";
@@ -112,7 +112,7 @@ export async function loadTasks(repo: string, only?: string[]): Promise<Task[]> 
   const names = existsSync(dir(repo)) ? (await readdir(dir(repo))).filter((n) => /\.ya?ml$/.test(n)).sort() : [];
   const tasks: Task[] = [];
   for (const n of names) {
-    const t = parse(await readFile(join(dir(repo), n), "utf8")) as Task;
+    const t = await readYaml(join(dir(repo), n)) as Task;
     if (!t || !/^[\w.-]+$/.test(String(t.id)) || !/^[0-9a-f]{7,64}$/.test(String(t.commit)) || !String(t.request ?? "").trim()) {
       throw new Error(`${join(dir(repo), n)} needs a valid id, commit and request.`);
     }

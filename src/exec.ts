@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 export interface ExecResult {
   code: number | null;
@@ -43,7 +44,8 @@ export function exec(cmd: string, args: string[], opts: ExecOptions = {}): Promi
       : undefined;
     // SIGTERM lets "docker run" stop its container.
     const onExit = () => kill("SIGTERM");
-    process.once("exit", onExit);
+    // Before other listeners, which remove the files that the program may still use.
+    process.prependOnceListener("exit", onExit);
     const cleanup = () => {
       clearTimeout(timer);
       process.removeListener("exit", onExit);
@@ -51,9 +53,12 @@ export function exec(cmd: string, args: string[], opts: ExecOptions = {}): Promi
     child.stdout.on("data", (d: Buffer) => out.push(d));
     child.stderr.on("data", (d: Buffer) => err.push(d));
     child.stdin.on("error", () => {}); // The program may exit without reading its input.
-    child.on("error", (e) => {
+    child.on("error", (e: NodeJS.ErrnoException) => {
       cleanup();
-      reject(new Error(`Could not run ${cmd}: ${e.message}`));
+      // Node reports a missing folder in the same way as a missing program.
+      const why = e.code !== "ENOENT" ? e.message
+        : opts.cwd && !existsSync(opts.cwd) ? `the folder ${opts.cwd} does not exist` : "it is not installed, or not in your PATH";
+      reject(new Error(`Could not run ${cmd}: ${why}`));
     });
     child.on("close", (code) => {
       cleanup();

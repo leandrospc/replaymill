@@ -2,6 +2,7 @@ import { chmod, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.js";
 import { exec, type ExecResult } from "./exec.js";
+import { ownerLabel, willUseDocker } from "./workspace.js";
 
 export const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
@@ -18,9 +19,10 @@ export class Sandbox {
       const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", LANG: "C.UTF-8", ...config.env };
       return ["env", "-i", ...Object.entries(env).map(([k, v]) => `${k}=${v}`), "sh", "-c", command];
     }
+    willUseDocker();
     const user = process.getuid ? ["--user", `${process.getuid()}:${process.getgid!()}`] : [];
     return [
-      "docker", "run", "--rm", "--init", "--label", this.label, ...user,
+      "docker", "run", "--rm", "--init", "--label", this.label, "--label", ownerLabel, ...user,
       "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "1024",
       ...(network ? [] : ["--network", "none"]),
       "--mount", `type=bind,source=${dir},target=/work`, "--workdir", "/work",
@@ -35,7 +37,7 @@ export class Sandbox {
     const r = await exec(cmd!, args, { cwd: this.dir, timeoutMs: this.config.testTimeoutMinutes * 60_000 });
     if (r.timedOut) await this.stop();
     // Docker uses 125 for its own failures, such as a missing image.
-    if (this.config.isolation === "docker" && r.code === 125) throw new Error(`Docker failed: ${r.stderr.trim()}`);
+    if (this.config.isolation === "docker" && r.code === 125) throw new Error(`Docker could not start ${this.config.image}: ${r.stderr.trim()}`);
     return r;
   }
 

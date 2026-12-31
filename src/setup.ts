@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Config } from "./config.js";
 import { sh } from "./sandbox.js";
@@ -113,6 +113,8 @@ export async function writeFactory(
     env: Object.entries(config.env).map(([k, v]) => `-e ${sh(`${k}=${v}`)}`).join(" "),
     levels: levels(trial),
   };
+  // Everything is filled in before the first file is written.
+  const texts: { path: string; text: string }[] = [];
   for (const { template, path } of files) {
     const source = await readFile(new URL(template, TEMPLATES), "utf8");
     // GitHub's own ${{ ... }} expressions have spaces inside the braces, so they never match.
@@ -120,10 +122,23 @@ export async function writeFactory(
       if (!(key in values)) throw new Error(`Unknown value ${key} in ${template}`);
       return values[key]!;
     });
-    const target = join(repo, path);
-    await mkdir(dirname(target), { recursive: true });
-    await writeFile(target, text);
-    if (path.endsWith(".sh")) await chmod(target, 0o755);
+    texts.push({ path, text });
+  }
+  const written: string[] = [];
+  try {
+    for (const { path, text } of texts) {
+      const target = join(repo, path);
+      await mkdir(dirname(target), { recursive: true });
+      // "wx" fails if the file exists, so that the clean-up below never removes a file of yours.
+      const file = await open(target, "wx");
+      written.push(target);
+      await file.writeFile(text).finally(() => file.close());
+      if (path.endsWith(".sh")) await chmod(target, 0o755);
+    }
+  } catch (e) {
+    // Half a factory would stop the next try, because setup never replaces a file.
+    for (const target of written) await rm(target, { force: true });
+    throw new Error(`Could not write the factory, so nothing was kept: ${(e as Error).message}`);
   }
   return { files: files.map((f) => f.path), dir: platform.dir };
 }
