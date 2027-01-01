@@ -150,7 +150,7 @@ test("trial report --json prints only the latest saved results", () => {
     agent: "stand-in",
     runs: [{
       task: "pr-2", attempt: 1, type: "fix", size: "small", status: "passed",
-      costUsd: 0, agentLines: 1, originalLines: 1, extraFiles: [],
+      costUsd: 0, minutes: 1, agentLines: 1, originalLines: 1, extraFiles: [],
     }],
     skipped: 0,
   };
